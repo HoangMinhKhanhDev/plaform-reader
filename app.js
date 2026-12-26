@@ -10,7 +10,7 @@ const fmtDate = (t) => { try { return new Date(t).toLocaleString("vi-VN"); } cat
 
 const SINGLE = !!window.__SINGLE__;
 let docGen = 0;              // generation counter: async work checks it is still current
-let cur = null;              // {kind,name,size,bytes,file,sessionId,urls:[],observers:[],zoom,applyZoom}
+let cur = null;              // {kind,name,size,bytes,file,facade,tracker,urls:[],observers:[],zoom,applyZoom}
 let coreEx = null, corePromise = null;
 
 function toast(msg, ms = 3200) {
@@ -64,6 +64,37 @@ let bgParams = (() => {
   return { op: 22, blur: 10, bright: 90 };
 })();
 let bgParamsRaf = false;
+let bgSrcDataUrl = null, bgBakedKey = "", bgBakeTimer = null;
+/* Bake blur+brightness into a downscaled bitmap once (debounced): a live CSS
+   filter on a fullscreen fixed layer forces a GPU re-filter every scroll
+   frame; a baked texture is composited for free, like a native layer. */
+async function bakeBgImage() {
+  const src = bgSrcDataUrl;
+  if (!src) return;
+  const key = bgParams.blur + "|" + bgParams.bright + "|" + src.length;
+  if (key === bgBakedKey) return;
+  try {
+    const img = new Image();
+    img.src = src;
+    await (img.decode ? img.decode() : new Promise((r) => { img.onload = r; img.onerror = r; }));
+    if (src !== bgSrcDataUrl) return;
+    const maxW = Math.min(1280, Math.max(1, innerWidth || 1280), img.naturalWidth || 1280);
+    const scale = maxW / Math.max(1, img.naturalWidth);
+    const pad = Math.ceil(bgParams.blur * 2) + 2;
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.naturalWidth * scale) + pad * 2;
+    c.height = Math.round(img.naturalHeight * scale) + pad * 2;
+    const ctx = c.getContext("2d");
+    ctx.filter = `blur(${bgParams.blur}px) brightness(${bgParams.bright / 100})`;
+    ctx.drawImage(img, pad, pad, img.naturalWidth * scale, img.naturalHeight * scale);
+    const layer = $("bgLayer");
+    if (!layer || src !== bgSrcDataUrl) return;
+    bgBakedKey = key;
+    layer.style.backgroundImage = `url(${c.toDataURL("image/jpeg", 0.85)})`;
+    layer.style.filter = "none";
+  } catch { /* keep the CSS-filter path */ }
+}
+function bgParamsKey() { return bgParams.blur + "|" + bgParams.bright + "|" + (bgSrcDataUrl ? bgSrcDataUrl.length : 0); }
 function applyBgParams() {
   if (bgParamsRaf) return;
   bgParamsRaf = true;
@@ -72,8 +103,12 @@ function applyBgParams() {
     const l = $("bgLayer");
     if (l) {
       l.style.opacity = String(bgParams.op / 100);
-      l.style.filter = `blur(${bgParams.blur}px) brightness(${bgParams.bright / 100})`;
+      // Live filter only while the baked bitmap for these settings is stale.
+      if (bgSrcDataUrl && bgBakedKey !== bgParamsKey()) {
+        l.style.filter = `blur(${bgParams.blur}px) brightness(${bgParams.bright / 100})`;
+      }
     }
+    if (bgSrcDataUrl) { clearTimeout(bgBakeTimer); bgBakeTimer = setTimeout(bakeBgImage, 160); }
     document.documentElement.style.setProperty("--glass-blur", (6 + bgParams.blur) + "px");
     const setOut = (id, v) => { const o = $(id); if (o) o.textContent = v; };
     setOut("bgOpOut", bgParams.op + "%");
@@ -86,6 +121,8 @@ function applyBgParams() {
   });
 }
 function applyBgImage(dataUrl) {
+  bgSrcDataUrl = dataUrl || null;
+  bgBakedKey = "";
   const layer = $("bgLayer");
   const has = !!dataUrl;
   document.body.classList.toggle("has-bgimg", has);
@@ -285,8 +322,30 @@ function adjustDocContrast() {
     paint(el, `rgb(${m(c[0])}, ${m(c[1])}, ${m(c[2])})`);
   });
 }
+/* Scroll-position tracking without layout reads: an IntersectionObserver
+   keeps cur.tracker.idx current, so the scroll handler never calls
+   getBoundingClientRect over every page (forced reflow per scroll tick). */
+function trackCurrentPage(els, kind) {
+  if (!cur || !els.length) return;
+  const tracker = { kind, total: els.length, idx: 0 };
+  cur.tracker = tracker;
+  const io = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (e.isIntersecting) tracker.idx = Number(e.target.dataset.trackIdx || 0);
+    }
+  }, { rootMargin: "-40% 0px -55% 0px", threshold: 0 });
+  els.forEach((el, i) => { el.dataset.trackIdx = String(i); io.observe(el); });
+  trackObserver(io);
+}
 function currentProgressInfo() {
   if (!cur) return null;
+  const tk = cur.tracker;
+  if (tk && (cur.kind === "docx" || cur.kind === "pdf" || cur.kind === "pptx")) {
+    const idx = Math.min(tk.idx, tk.total - 1);
+    const word = cur.kind === "pptx" ? "Slide" : "Trang";
+    const key = cur.kind === "pptx" ? "slide" : "page";
+    return { data: { [key]: idx, scrollY: scrollY }, label: `${word} ${idx + 1}/${tk.total}`, progress: tk.total > 1 ? idx / (tk.total - 1) : 1 };
+  }
   const vh = innerHeight;
   const findIdx = (els) => {
     let idx = 0;
@@ -372,36 +431,36 @@ async function generateThumbForRecord(rec) {
         await setT(c.toDataURL("image/jpeg", 0.72), false);
       } finally { doc.destroy?.(); }
     } else if (kind === "xlsx") {
-      const { ex, id } = await coreOpen(1, bytes);
+      const fac = await coreOpen(1, bytes);
       try {
-        const rows = coreJSON(ex, ex.doc_rows(id, 0, 0, 14));
+        const rows = await fac.rows(0, 0, 14);
         const u = drawGridThumb(rows);
         if (u) await setT(u, false);
-      } finally { ex.doc_close(id); }
+      } finally { fac.close(); }
     } else if (kind === "docx" || kind === "odt" || kind === "epub" || kind === "pptx") {
-      const { ex, id } = await coreOpen(CORE_CODE[kind], bytes);
+      const fac = await coreOpen(CORE_CODE[kind], bytes);
       try {
         if (backfillAbort) return;
         if (kind === "docx" || kind === "odt") {
-          const html = coreStr(ex, ex.doc_text(id));
+          const html = await fac.text();
           const d = document.createElement("div");
           d.innerHTML = html;
           const title = d.querySelector("h1, h2")?.textContent?.trim() || rec.name.replace(/\.[^.]+$/, "");
           const snip = (d.querySelector("p")?.textContent || "").trim().slice(0, 220);
           await setT(makeCoverHtml(title, snip, kind.toUpperCase()), true);
         } else if (kind === "epub") {
-          const j = coreJSON(ex, ex.doc_text(id));
+          const j = await fac.textJSON();
           const ch = j.chapters?.[0];
           await setT(makeCoverHtml(ch?.title || rec.name.replace(/\.[^.]+$/, ""), (ch?.html || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 220), "EPUB"), true);
         } else {
-          const j = coreJSON(ex, ex.doc_text(id));
+          const j = await fac.textJSON();
           const d = document.createElement("div");
           d.innerHTML = j.slides?.[0] || "";
           const title = d.querySelector("h1")?.textContent?.trim() || rec.name.replace(/\.[^.]+$/, "");
           const snip = (d.querySelector("p")?.textContent || "").trim().slice(0, 220);
           await setT(makeCoverHtml(title, snip, "PowerPoint"), true);
         }
-      } finally { ex.doc_close(id); }
+      } finally { fac.close(); }
     } else if (["txt", "md", "html", "rtf", "csv"].includes(kind)) {
       const text = decodeDocText(bytes);
       if (kind === "csv") {
@@ -437,6 +496,7 @@ function thumbElFor(rec) {
   if (rec.thumb) {
     const im = document.createElement("img");
     im.src = rec.thumb; im.alt = "";
+    im.loading = "lazy"; im.decoding = "async"; im.fetchPriority = "low";
     thumb.append(im);
   } else if (rec.thumbHtml) {
     const cov = document.createElement("div");
@@ -593,8 +653,52 @@ async function renderRecent() {
   setTimeout(() => backfillThumbs(allItems), 700);
 }
 
-/* ================= WASM core loader ================= */
-async function loadCore() {
+/* ================= WASM core: Worker backend (PWA) + sync fallback =================
+   Parsers run in a Web Worker so a big DOCX/XLSX parse never blocks scrolling,
+   touch or the spinner. The single-file build (and any browser where Worker
+   boot fails) uses the same facade over an in-page instance. WASM is compiled
+   with instantiateStreaming/async init — never initSync on the hot path. */
+const dec = new TextDecoder();
+let coreWorker = null, coreWorkerReady = null, workerSeq = 0;
+const workerPending = new Map();
+
+function workerCall(msg, transfer) {
+  return new Promise((resolve, reject) => {
+    const seq = ++workerSeq;
+    workerPending.set(seq, { resolve, reject });
+    try { coreWorker.postMessage({ seq, ...msg }, transfer || []); }
+    catch (e) { workerPending.delete(seq); reject(e); }
+  });
+}
+function ensureWorker() {
+  if (coreWorkerReady) return coreWorkerReady;
+  coreWorkerReady = (async () => {
+    if (SINGLE || typeof Worker === "undefined") throw new Error("worker-unavailable");
+    const w = new Worker(new URL("./core-worker.js", import.meta.url), { type: "module" });
+    coreWorker = w;
+    w.onmessage = (ev) => {
+      const m = ev.data || {};
+      if (m.ready === true || m.ready === false) { w._ready(m); return; }
+      const p = workerPending.get(m.seq);
+      if (!p) return;
+      workerPending.delete(m.seq);
+      if (m.ok) p.resolve(m); else p.reject(new Error(m.error || "Lỗi lõi đọc tài liệu."));
+    };
+    w.onerror = (e) => {
+      for (const p of workerPending.values()) p.reject(new Error("Lõi đọc tài liệu ngừng hoạt động."));
+      workerPending.clear();
+    };
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Lõi đọc tài liệu khởi động quá lâu.")), 15000);
+      w._ready = (m) => { clearTimeout(timer); if (m.ready) resolve(); else reject(new Error(m.error || "Không khởi động được lõi đọc tài liệu.")); };
+    });
+    return w;
+  })();
+  coreWorkerReady.catch(() => { coreWorkerReady = null; coreWorker = null; });
+  return coreWorkerReady;
+}
+/* In-page instance: single-file build, or fallback when the Worker cannot boot. */
+async function loadSyncCore() {
   if (coreEx) return coreEx;
   if (!corePromise) {
     corePromise = (async () => {
@@ -606,16 +710,20 @@ async function loadCore() {
           const readPromise = new Response(ds.readable).arrayBuffer();
           const w = ds.writable.getWriter();
           await w.write(bin); await w.close();
-          bytes = await readPromise;
+          bytes = new Uint8Array(await readPromise);
         } else {
           throw new Error("Trình duyệt này không giải nén được lõi tích hợp trong file. Hãy dùng bản PWA (link) thay thế.");
         }
         coreEx = await window.__initCore(bytes);
       } else {
         const glue = await import("./doccore.js");
-        const resp = await fetch("./doccore_bg.wasm");
-        if (!resp.ok) throw new Error("Không tải được lõi đọc tài liệu (HTTP " + resp.status + ")");
-        coreEx = glue.initSync({ module: await resp.arrayBuffer() });
+        // Async streaming compile (background thread); initSync only if that fails.
+        try { coreEx = await glue.default(fetch("./doccore_bg.wasm")); }
+        catch {
+          const resp = await fetch("./doccore_bg.wasm");
+          if (!resp.ok) throw new Error("Không tải được lõi đọc tài liệu (HTTP " + resp.status + ")");
+          coreEx = glue.initSync({ module: await resp.arrayBuffer() });
+        }
       }
       return coreEx;
     })();
@@ -630,33 +738,111 @@ function unpack(ex, packed) {
   ex.doc_free(ptr, len);
   return out;
 }
-const dec = new TextDecoder();
 function coreStr(ex, packed) { return dec.decode(unpack(ex, packed)); }
 function coreWrite(ex, data) { const ptr = ex.doc_alloc(data.length); new Uint8Array(ex.memory.buffer).set(data, ptr); return ptr; }
+function parseCoreJSON(txt) {
+  const j = JSON.parse(txt);
+  if (j && j.error) throw new Error(j.error);
+  return j;
+}
+/* Opens a document session. Returns a facade:
+   { id, meta(), text(), textJSON(), rows(sheet,start,n), entry(name), close() } */
 async function coreOpen(kindCode, bytes) {
-  const ex = await loadCore();
-  const ptr = coreWrite(ex, bytes);
-  const id = ex.doc_open(kindCode, ptr, bytes.length);
-  ex.doc_free(ptr, bytes.length);
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  try {
+    await ensureWorker();
+  } catch { /* fall through to the in-page core below */ }
+  if (coreWorker && coreWorkerReady) {
+    let opened = null;
+    try {
+      // Transfer a copy: the caller keeps its own bytes (pdf.js, re-open).
+      const copy = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+      opened = await workerCall({ op: "open", kind: kindCode, buf: copy }, [copy]);
+    } catch (e) {
+      if (!opened) throw e;
+    }
+    if (opened) {
+      const id = opened.id;
+      const fac = {
+        id, closed: false,
+        async meta() { return parseCoreJSON((await workerCall({ op: "meta", id })).text); },
+        async text() { return (await workerCall({ op: "text", id })).text; },
+        async textJSON() { return parseCoreJSON((await workerCall({ op: "text", id })).text); },
+        async rows(sheet, start, n) { return parseCoreJSON((await workerCall({ op: "rows", id, sheet, start, n })).text); },
+        async find(sheets, ql) { return parseCoreJSON((await workerCall({ op: "find", id, sheets: (sheets || []).map((s) => s.stored || 0), q: ql })).text); },
+        async entry(name) { return new Uint8Array((await workerCall({ op: "entry", id, name })).buf); },
+        close() { if (!fac.closed) { fac.closed = true; workerCall({ op: "close", id }).catch(() => {}); } },
+      };
+      return fac;
+    }
+  }
+  const ex = await loadSyncCore();
+  const ptr = coreWrite(ex, u8);
+  const id = ex.doc_open(kindCode, ptr, u8.length);
+  ex.doc_free(ptr, u8.length);
   if (!id) {
     let msg = "Không đọc được tài liệu.";
     try { msg = JSON.parse(coreStr(ex, ex.doc_last_error())).error || msg; } catch {}
     throw new Error(msg);
   }
-  return { ex, id };
+  const fac = {
+    id, closed: false,
+    async meta() { return parseCoreJSON(coreStr(ex, ex.doc_meta(id))); },
+    async text() { return coreStr(ex, ex.doc_text(id)); },
+    async textJSON() { return parseCoreJSON(coreStr(ex, ex.doc_text(id))); },
+    async rows(sheet, start, n) { return parseCoreJSON(coreStr(ex, ex.doc_rows(id, sheet, start, n))); },
+    async find(sheets, ql) {
+      const hits = [];
+      for (let s = 0; s < (sheets || []).length && hits.length < 60; s++) {
+        let start = 0;
+        const stored = sheets[s].stored || 0;
+        while (start < stored && hits.length < 60) {
+          const rows = await fac.rows(s, start, 400);
+          if (!rows.length) break;
+          rows.forEach((row, ri) => row.forEach((c, ci) => {
+            if (hits.length >= 60) return;
+            const t = Array.isArray(c) ? String(c[0] ?? "") : String(c ?? "");
+            if (t.toLowerCase().includes(ql)) hits.push({ s, r: start + ri, c: ci });
+          }));
+          start += rows.length;
+        }
+      }
+      return hits;
+    },
+    async entry(name) {
+      const nb = new TextEncoder().encode(name);
+      const p = coreWrite(ex, nb);
+      const packed = ex.doc_entry(id, p, nb.length);
+      ex.doc_free(p, nb.length);
+      return unpack(ex, packed);
+    },
+    close() { if (!fac.closed) { fac.closed = true; try { ex.doc_close(id); } catch {} } },
+  };
+  return fac;
 }
-function coreJSON(ex, packed) {
-  const txt = coreStr(ex, packed);
-  const j = JSON.parse(txt);
-  if (j && j.error) throw new Error(j.error);
-  return j;
+/* Pre-boot the worker (+WASM compile) off the critical path: on an idle
+   callback after first paint, and immediately on the user's first tap. */
+let coreWarmed = false;
+function warmCore() {
+  if (coreWarmed || SINGLE) return;
+  coreWarmed = true;
+  ensureWorker().then(() => {}).catch(() => {});
+  // If this user opens PDFs, pre-import pdf.js in the background too so the
+  // first PDF on a phone does not stall on a ~660KB download + parse.
+  try {
+    if (localStorage.getItem("reader-pdf-seen") === "1") import("./vendor/pdfjs/pdf.mjs").catch(() => {});
+  } catch {}
 }
-function coreEntry(ex, id, name) {
-  const nb = new TextEncoder().encode(name);
-  const ptr = coreWrite(ex, nb);
-  const packed = ex.doc_entry(id, ptr, nb.length);
-  ex.doc_free(ptr, nb.length);
-  return unpack(ex, packed);
+if (!SINGLE) {
+  // On a metered/slow connection, do not spend data pre-warming in the
+  // background — wait for the user's first tap (a clear intent signal) instead.
+  const conn = navigator.connection;
+  const slowConn = !!conn && (conn.saveData || /2g|3g/.test(conn.effectiveType || ""));
+  addEventListener("pointerdown", warmCore, { once: true, passive: true });
+  if (!slowConn) {
+    if ("requestIdleCallback" in window) requestIdleCallback(warmCore, { timeout: 4000 });
+    else setTimeout(warmCore, 2500);
+  }
 }
 const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", svg: "image/svg+xml", tif: "image/tiff", tiff: "image/tiff", emf: "image/x-emf", wmf: "image/x-wmf" };
 function mimeOf(path) {
@@ -673,27 +859,34 @@ function makeWmfPlaceholder(path, w, h) {
   if (h) d.style.height = h + "px";
   return d;
 }
-async function resolveZipImages(container, ex, id, gen) {
+async function resolveZipImages(container, fac, gen) {
   const imgs = [...container.querySelectorAll('img[data-zip]')];
-  for (const img of imgs) {
+  // Extract in batches without a frame wait per image (was: 1 rAF per image,
+  // which alone added seconds on image-rich documents). Yield every 24 so
+  // the spinner/touch stay responsive on the sync fallback path.
+  for (let b = 0; b < imgs.length; b += 24) {
     if (gen !== docGen) return;
-    const path = img.getAttribute("data-zip");
-    if (/\.(wmf|emf)$/i.test(path)) {
-      const ph = makeWmfPlaceholder(path, parseFloat(img.style.width) || 0, parseFloat(img.style.height) || 0);
-      if (img.style.width) ph.style.width = img.style.width;
-      if (img.style.height) ph.style.height = img.style.height;
-      if (img.alt) ph.title = img.alt;
-      img.replaceWith(ph);
-      continue;
-    }
-    try {
-      const bytes = coreEntry(ex, id, path);
-      if (!bytes.length) { img.remove(); continue; }
-      const url = URL.createObjectURL(new Blob([bytes], { type: mimeOf(path) }));
-      cur?.urls.push(url);
-      img.src = url;
-    } catch { img.remove(); }
-    await nextFrame();
+    const jobs = imgs.slice(b, b + 24).map(async (img) => {
+      const path = img.getAttribute("data-zip");
+      if (/\.(wmf|emf)$/i.test(path)) {
+        const ph = makeWmfPlaceholder(path, parseFloat(img.style.width) || 0, parseFloat(img.style.height) || 0);
+        if (img.style.width) ph.style.width = img.style.width;
+        if (img.style.height) ph.style.height = img.style.height;
+        if (img.alt) ph.title = img.alt;
+        img.replaceWith(ph);
+        return;
+      }
+      try {
+        const bytes = await fac.entry(path);
+        if (!bytes.length) { img.remove(); return; }
+        const url = URL.createObjectURL(new Blob([bytes], { type: mimeOf(path) }));
+        cur?.urls.push(url);
+        img.src = url;
+        img.decoding = "async";
+      } catch { img.remove(); }
+    });
+    await Promise.all(jobs);
+    if (b + 24 < imgs.length) await nextFrame();
   }
 }
 
@@ -730,17 +923,30 @@ function decodeDocText(bytes) {
 }
 
 /* ================= sanitize ================= */
+function sanitizeEl(e) {
+  for (const a of [...e.attributes]) {
+    const n = a.name.toLowerCase(), v = a.value.trim().toLowerCase();
+    if (n.startsWith("on")) e.removeAttribute(a.name);
+    else if ((n === "href" || n === "src" || n === "xlink:href" || n === "action") && (v.startsWith("javascript:") || v.startsWith("vbscript:") || v.startsWith("data:text/html"))) e.removeAttribute(a.name);
+    else if (n === "style" && (v.includes("expression(") || v.includes("javascript:"))) e.removeAttribute(a.name);
+  }
+}
 function sanitizeContainer(root) {
   root.querySelectorAll("script, iframe, object, embed, form, base, link, meta, title").forEach((e) => e.remove());
-  root.querySelectorAll("*").forEach((e) => {
-    for (const a of [...e.attributes]) {
-      const n = a.name.toLowerCase(), v = a.value.trim().toLowerCase();
-      if (n.startsWith("on")) e.removeAttribute(a.name);
-      else if ((n === "href" || n === "src" || n === "xlink:href" || n === "action") && (v.startsWith("javascript:") || v.startsWith("vbscript:") || v.startsWith("data:text/html"))) e.removeAttribute(a.name);
-      else if (n === "style" && (v.includes("expression(") || v.includes("javascript:"))) e.removeAttribute(a.name);
-    }
-  });
+  root.querySelectorAll("*").forEach(sanitizeEl);
   return root;
+}
+/* Chunked variant for very large documents: sanitizing tens of thousands of
+   nodes in one synchronous pass is a multi-hundred-ms long task on phones. */
+async function sanitizeContainerChunked(root, gen) {
+  root.querySelectorAll("script, iframe, object, embed, form, base, link, meta, title").forEach((e) => e.remove());
+  const els = [...root.querySelectorAll("*")];
+  for (let i = 0; i < els.length; i += 400) {
+    if (gen !== docGen) return false;
+    for (let j = i; j < Math.min(i + 400, els.length); j++) sanitizeEl(els[j]);
+    if (i + 400 < els.length) await new Promise((r) => setTimeout(r, 0));
+  }
+  return true;
 }
 function trackObserver(o) { cur?.observers.push(o); return o; }
 function revokeAll() {
@@ -790,7 +996,7 @@ function hideReader() {
 }
 async function closeCurrent() {
   const gen = ++docGen;
-  if (cur?.sessionId && coreEx) { try { coreEx.doc_close(cur.sessionId); } catch {} }
+  try { cur?.facade?.close(); } catch {}
   revokeAll();
   cur = null;
   return gen;
@@ -818,7 +1024,7 @@ async function openFile(file, opts = {}) {
     if (gen !== docGen) return;
     if (bytes.length > 400 * 1024 * 1024) throw new Error("File quá lớn (>400 MB) để mở trên trình duyệt điện thoại.");
     const kind = detectKind(file.name, bytes);
-    cur = { kind, name: file.name, size: file.size, bytes, file, sessionId: 0, urls: [], observers: [], zoom: 1, gen, searchData: null, recordId: opts.recordId || null, restorePos: opts.pos || null, thumbSaved: false };
+    cur = { kind, name: file.name, size: file.size, bytes, file, facade: null, tracker: null, urls: [], observers: [], zoom: 1, gen, searchData: null, recordId: opts.recordId || null, restorePos: opts.pos || null, thumbSaved: false };
     if (!cur.recordId) cur.recordId = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
     saveRecent(file, cur.recordId).then(() => renderRecent()).catch(() => {});
 
@@ -1053,6 +1259,7 @@ async function loadPdfJs() {
       const mod = await import(u);
       const worker = u.includes("vendor") ? "./vendor/pdfjs/pdf.worker.mjs" : u.replace("pdf.mjs", "pdf.worker.mjs");
       mod.GlobalWorkerOptions.workerSrc = worker;
+      try { localStorage.setItem("reader-pdf-seen", "1"); } catch {}
       return mod;
     } catch (e) { lastErr = e; }
   }
@@ -1181,9 +1388,11 @@ async function openPdf(gen) {
   }
 
   const rendered = new Set();
+  let pdfEpoch = 0; // bumped on zoom/rotate/resize: in-flight renders are cancelled
   async function renderPage(p) {
     if (rendered.has(p) || gen !== docGen) return;
     rendered.add(p);
+    const epoch = pdfEpoch;
     const el = pageEls[p - 1];
     try {
       const page = await doc.getPage(p);
@@ -1200,8 +1409,11 @@ async function openPdf(gen) {
         fitScale = Math.min((containerW - 4) / baseVp.width, 2.2);
       }
       const cssScale = fitScale * cur.zoom;
-      const dpr = Math.min(devicePixelRatio || 1, 2);
+      let dpr = Math.min(devicePixelRatio || 1, 2);
       const vpCss = page.getViewport({ scale: cssScale, rotation });
+      // Cap backing-store pixels (zoom 4x on a dense screen otherwise allocates
+      // a multi-thousand-pixel canvas per page — the classic mobile-PDF OOM).
+      dpr = Math.min(dpr, 2560 / Math.max(1, vpCss.width), 2560 / Math.max(1, vpCss.height));
       const vpCanvas = page.getViewport({ scale: cssScale * dpr, rotation });
       el.canvas.width = Math.floor(vpCanvas.width);
       el.canvas.height = Math.floor(vpCanvas.height);
@@ -1209,7 +1421,10 @@ async function openPdf(gen) {
       el.canvas.style.height = Math.floor(vpCss.height) + "px";
       el.sheet.style.width = Math.floor(vpCss.width) + "px";
       el.sheet.style.height = Math.floor(vpCss.height) + "px";
-      await page.render({ canvasContext: el.canvas.getContext("2d"), viewport: vpCanvas }).promise;
+      const task = page.render({ canvasContext: el.canvas.getContext("2d"), viewport: vpCanvas });
+      el._task = task;
+      await task.promise;
+      if (epoch !== pdfEpoch || gen !== docGen) return;
       if (p === 1 && !cur.thumbSaved) {
         try {
           // pdf.js may render via OffscreenCanvas (readback from the visible
@@ -1281,16 +1496,49 @@ async function openPdf(gen) {
       } catch {}
 
       page.cleanup();
+      // Memory recycling: keep at most ~8 rendered pages' canvases/text in
+      // RAM. Evicted pages re-render via the same IntersectionObserver when
+      // scrolled back — a long PDF no longer grows without bound on phones.
+      if (rendered.size > 8) {
+        const curPage = (cur.tracker ? cur.tracker.idx + 1 : p);
+        const far = [...rendered].map((pp) => ({ pp, d: Math.abs(pp - curPage) })).sort((a, b) => b.d - a.d);
+        for (const { pp, d } of far) {
+          if (rendered.size <= 8) break;
+          if (d <= 1) continue;
+          const fel = pageEls[pp - 1];
+          if (!fel) continue;
+          try { fel._task?.cancel?.(); } catch {}
+          fel._task = null;
+          fel.canvas.width = 0; fel.canvas.height = 0;
+          fel.textDiv.replaceChildren(); fel.annDiv.replaceChildren();
+          rendered.delete(pp);
+        }
+      }
     } catch { /* keep placeholder */ }
   }
 
+  // Bounded render queue (2 in flight): fast scroll no longer launches a
+  // render per page that swept past the viewport.
+  const renderQueue = [];
+  let renderActive = 0;
+  function pumpRenderQueue() {
+    while (renderActive < 2 && renderQueue.length) {
+      const p = renderQueue.shift();
+      renderActive++;
+      renderPage(p).finally(() => { renderActive--; pumpRenderQueue(); });
+    }
+  }
   const io = new IntersectionObserver((es) => {
-    for (const e of es) if (e.isIntersecting) renderPage(Number(e.target.dataset.page));
+    for (const e of es) if (e.isIntersecting) { renderQueue.push(Number(e.target.dataset.page)); pumpRenderQueue(); }
   }, { rootMargin: "600px 0px" });
   trackObserver(io);
   const clearRendered = () => {
+    pdfEpoch++;
+    renderQueue.length = 0;
     rendered.clear();
     for (const el of pageEls) {
+      try { el._task?.cancel?.(); } catch {}
+      el._task = null;
       el.canvas.width = 0; el.canvas.height = 0;
       el.textDiv.replaceChildren();
       el.annDiv.replaceChildren();
@@ -1303,6 +1551,7 @@ async function openPdf(gen) {
   }
   };
   pageEls.forEach((el) => io.observe(el.wrap));
+  trackCurrentPage(pageEls.map((el) => el.wrap), "pdf");
 
   $("btnZoomIn").hidden = $("btnZoomOut").hidden = false;
   cur.applyZoom = clearRendered;
@@ -1363,11 +1612,11 @@ async function openPdf(gen) {
 }
 async function fillPdfText(gen, textBox, alreadyShown) {
   try {
-    const { ex, id } = await coreOpen(CORE_CODE.pdf, cur.bytes);
-    if (gen !== docGen) return;
-    cur.sessionId = id;
-    const meta = coreJSON(ex, ex.doc_meta(id));
-    const j = coreJSON(ex, ex.doc_text(id));
+    const fac = await coreOpen(CORE_CODE.pdf, cur.bytes);
+    if (gen !== docGen) { fac.close(); return; }
+    cur.facade = fac;
+    const meta = await fac.meta();
+    const j = await fac.textJSON();
     cur.searchData = { type: "pdf", pages: j.pages || [] };
     textBox.textContent = (j.pages || []).map((t, i) => `--- Trang ${i + 1} ---\n${t}`).join("\n\n") || "(PDF không có lớp văn bản — có thể là ảnh quét. Bản hiển thị trang vẫn đọc được.)";
     if (meta.pages) setMeta(`PDF · ${meta.pages} trang · ${meta.encrypted ? "có mã hóa (đã đọc được văn bản) · " : ""}${fmtSize(cur.size)}`);
@@ -1379,13 +1628,13 @@ async function fillPdfText(gen, textBox, alreadyShown) {
 /* ================= spreadsheet (Rust core) ================= */
 async function openSheet(gen) {
   showReader(cur.name, fmtSize(cur.size), "Bảng tính");
-  const { ex, id } = await coreOpen(CORE_CODE.xlsx, cur.bytes);
-  if (gen !== docGen) return;
-  cur.sessionId = id;
-  const meta = coreJSON(ex, ex.doc_meta(id));
+  const fac = await coreOpen(CORE_CODE.xlsx, cur.bytes);
+  if (gen !== docGen) { fac.close(); return; }
+  cur.facade = fac;
+  const meta = await fac.meta();
   const sheets = meta.sheets || [];
   setMeta(`Bảng tính · ${sheets.length} sheet${sheets.some((s) => s.truncated) ? " · (file lớn: chỉ giữ một phần đầu, xem ghi chú)" : ""}`);
-  cur.sheetState = { ex, id, sheets, idx: 0, loaded: 0 };
+  cur.sheetState = { fac, sheets, idx: 0, loaded: 0 };
 
   const startIdx = (cur.restorePos?.sheet >= 0 && cur.restorePos.sheet < sheets.length) ? cur.restorePos.sheet : 0;
   const tabs = $("sheetTabs");
@@ -1525,18 +1774,18 @@ async function renderSheet(idx) {
   async function loadMore() {
     if (gen !== docGen || st.idx !== idx) return;
     const start = st.loaded;
-    const rows = coreJSON(st.ex, st.ex.doc_rows(st.id, idx, start, CHUNK));
+    const rows = await st.fac.rows(idx, start, CHUNK);
     if (!rows.length) { sentinel.remove(); return; }
-    const frag = document.createDocumentFragment();
+    // Build the chunk as one HTML string + a single insertAdjacentHTML parse
+    // instead of ~2000 createElement calls per chunk (measured several-fold
+    // faster chunk insertion on phone CPUs; same escaping as the old path:
+    // cell text/attrs always esc()'d, rich cell HTML comes from the core as before).
+    let html = "";
     rows.forEach((row, ri) => {
       const r = start + ri;
       if (hiddenRows.has(r)) return;
-      const tr = document.createElement("tr");
-      if (r < freezeRows) tr.dataset.frozen = "1";
       const ht = rowHeights.get(r);
-      if (ht) tr.style.height = ht * 1.333 + "px";
-      const no = document.createElement("td"); no.className = "rowno"; no.textContent = String(r + 1);
-      tr.append(no);
+      html += "<tr" + (r < freezeRows ? ' data-frozen="1"' : "") + (ht ? ` style="height:${ht * 1.333}px"` : "") + `><td class="rowno">${r + 1}</td>`;
       const overflowSkip = new Set();
       const colPx = (cc) => { const w = (info.colWidths && info.colWidths[cc]) || 0; return w > 0 ? Math.min(560, Math.max(14, w * 7 + 5)) : 64; };
       for (const c of visibleCols) {
@@ -1547,16 +1796,9 @@ async function renderSheet(idx) {
         const text = Array.isArray(raw) ? String(raw[0] ?? "") : String(raw ?? "");
         const code = Array.isArray(raw) ? raw[1] : null;
         const richHtml = Array.isArray(raw) && raw.length > 2 ? raw[2] : null;
-        const td = document.createElement("td");
-        if (richHtml) {
-          td.innerHTML = richHtml;
-          td.title = text;
-        } else {
-          td.textContent = text;
-          if (text) td.title = text;
-        }
+        let attrs = "";
         const span = spanMap.get(key);
-        if (span) { if (span[0] > 1) td.rowSpan = span[0]; if (span[1] > 1) td.colSpan = span[1]; }
+        if (span) { if (span[0] > 1) attrs += ` rowspan="${span[0]}"`; if (span[1] > 1) attrs += ` colspan="${span[1]}"`; }
         if (!span && text && !(code && code.includes("wr"))) {
           // Excel-style overflow: extend over adjacent empty cells until the text fits
           let ext = 1, wsum = colPx(c);
@@ -1572,16 +1814,19 @@ async function renderSheet(idx) {
             wsum += colPx(nc);
             ext++;
           }
-          if (ext > 1) td.colSpan = ext;
+          if (ext > 1) attrs += ` colspan="${ext}"`;
         }
-        if (code) td.style.cssText = styleCss(code);
-        if ((!code || !code.includes("al:")) && isNumericText(text)) td.style.textAlign = "right";
+        let css = "";
+        if (code) css = styleCss(code);
+        if ((!code || !code.includes("al:")) && isNumericText(text)) css += "text-align:right;";
+        if (css) attrs += ` style="${esc(css)}"`;
+        if (richHtml || text) attrs += ` title="${esc(text)}"`;
         // (text overflow into empty neighbours handled via colspan above)
-        tr.append(td);
+        html += `<td${attrs}>${richHtml || esc(text)}</td>`;
       }
-      frag.append(tr);
+      html += "</tr>";
     });
-    tbody.append(frag);
+    tbody.insertAdjacentHTML("beforeend", html);
     st.loaded += rows.length;
     if (start === 0 && !cur.thumbSaved) {
       const u = drawGridThumb(rows);
@@ -1628,7 +1873,7 @@ async function renderSheet(idx) {
       sheetInner.append(imEl);
       (async () => {
         try {
-          const bytes = coreEntry(st.ex, st.id, path);
+          const bytes = await st.fac.entry(path);
           if (!bytes.length) { imEl.remove(); return; }
           const url = URL.createObjectURL(new Blob([bytes], { type: mimeOf(path) }));
           cur.urls.push(url);
@@ -1662,10 +1907,10 @@ function fontStackFor(font) {
 async function openDocHtml(gen) {
   const isDocx = cur.kind === "docx";
   showReader(cur.name, fmtSize(cur.size), isDocx ? "Word" : "Văn bản ODT");
-  const { ex, id } = await coreOpen(CORE_CODE[cur.kind], cur.bytes);
-  if (gen !== docGen) return;
-  cur.sessionId = id;
-  const html = coreStr(ex, ex.doc_text(id));
+  const fac = await coreOpen(CORE_CODE[cur.kind], cur.bytes);
+  if (gen !== docGen) { fac.close(); return; }
+  cur.facade = fac;
+  const html = await fac.text();
   if (html.startsWith('{"error"')) throw new Error(JSON.parse(html).error || "Lỗi đọc tài liệu");
   if (!isDocx) {
     const body = document.createElement("div");
@@ -1674,7 +1919,7 @@ async function openDocHtml(gen) {
     sanitizeContainer(body);
     $("content").append(body);
     saveThumb(makeCoverHtml(body.querySelector("h1, h2")?.textContent?.trim() || cur.name.replace(/\.[^.]+$/, ""), (body.querySelector("p")?.textContent || "").trim().slice(0, 220), "ODT"), true);
-    resolveZipImages(body, ex, id, gen);
+    resolveZipImages(body, fac, gen);
     adjustDocContrast();
     restoreScrollY();
     return;
@@ -1682,7 +1927,7 @@ async function openDocHtml(gen) {
 
   // ---- Print Layout: paginate like Word (measured, section page geometry) ----
   let meta = {};
-  try { meta = coreJSON(ex, ex.doc_meta(id)); } catch {}
+  try { meta = await fac.meta(); } catch {}
   const pt2px = (v) => (v || 72) * 96 / 72;
   const pageWpt = meta.pageWpt || 595, pageHpt = meta.pageHpt || 842;
   const mT = pt2px(meta.marginTop ?? 72), mR = pt2px(meta.marginRight ?? 72);
@@ -1698,11 +1943,11 @@ async function openDocHtml(gen) {
   measurer.style.fontSize = ((meta.fontSizePt || 11) * 96 / 72) + "px";
   measurer.style.lineHeight = "1.35";
   measurer.innerHTML = html;
-  sanitizeContainer(measurer);
+  if (!(await sanitizeContainerChunked(measurer, gen))) { measurer.remove(); return; }
   document.body.append(measurer);
   try { await document.fonts.ready; } catch {}
   if (gen !== docGen) { measurer.remove(); return; }
-  await resolveZipImages(measurer, ex, id, gen);
+  await resolveZipImages(measurer, fac, gen);
   await Promise.all([...measurer.querySelectorAll("img")].map((im) => (im.decode ? im.decode().catch(() => {}) : Promise.resolve())));
   if (gen !== docGen) { measurer.remove(); return; }
 
@@ -1749,18 +1994,34 @@ async function openDocHtml(gen) {
     if (fit > 2 && tops.length - fit === 1) fit--;
     if (fit === 0) return [null, el];
     const targetTop = tops[fit];
+    // Find the first character on the target line. Char line-tops are monotonic
+    // within a text node, so binary-search each node (log n layout probes)
+    // instead of building a Range per character — the old scan was a top
+    // main-thread cost on long paragraphs over a slow phone CPU.
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const probe = document.createRange();
+    const lineTopAt = (node, idx) => {
+      probe.setStart(node, 0);
+      probe.setEnd(node, idx + 1);
+      const rs = probe.getClientRects();
+      return rs.length ? rs[rs.length - 1].top : null;
+    };
     let boundary = null;
     while (walker.nextNode()) {
       const node = walker.currentNode;
-      const text = node.nodeValue || "";
-      for (let idx = 0; idx < text.length; idx++) {
-        const cr = document.createRange();
-        cr.setStart(node, idx); cr.setEnd(node, idx + 1);
-        const r = cr.getBoundingClientRect();
-        if (Math.abs(r.top - targetTop) < 3) { boundary = { node, idx }; break; }
+      const len = (node.nodeValue || "").length;
+      if (!len) continue;
+      let lo = 0, hi = len - 1, ans = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const t = lineTopAt(node, mid);
+        if (t === null) break;
+        if (t >= targetTop - 3) { ans = mid; hi = mid - 1; } else lo = mid + 1;
       }
-      if (boundary) break;
+      if (ans >= 0) {
+        const t = lineTopAt(node, ans);
+        if (t !== null && Math.abs(t - targetTop) < 3) { boundary = { node, idx: ans }; break; }
+      }
     }
     if (!boundary) return [null, el];
     const headRange = document.createRange();
@@ -1796,9 +2057,13 @@ async function openDocHtml(gen) {
     if (cg) head.append(cg.cloneNode(true));
     const rows = [...el.querySelectorAll("tr")];
     const headerRow = el.querySelector("tr th")?.closest("tr") || null;
+    // Read every row height first (one layout) before moving any row (each
+    // append would invalidate layout and force a fresh reflow on a phone).
+    const rowHeights = rows.map((r) => r.getBoundingClientRect().height);
     let used = 0, moved = 0;
-    for (const row of rows) {
-      const rh = row.getBoundingClientRect().height;
+    for (let ri = 0; ri < rows.length; ri++) {
+      const row = rows[ri];
+      const rh = rowHeights[ri];
       if (moved > 0 && used + rh > availPx) break;
       if (moved === 0 && rh > availPx) break;
       head.append(row);
@@ -1829,8 +2094,20 @@ async function openDocHtml(gen) {
   const newPage = () => { pages.push(curPage); curPage = []; remaining = contentHpx; prevMb = 0; };
 
   let qi = 0;
-  while (qi < queue.length) {
-    if (gen !== docGen) { measurer.remove(); return; }
+  let paginateIter = 0;
+  // Resumable pagination: stops after `pageLimit` completed pages so the
+  // caller can display the first pages immediately, then resumes for the rest
+  // (perceived open time on phones drops from whole-document to first-page).
+  async function paginateUntil(pageLimit) {
+  while (qi < queue.length && pages.length < pageLimit) {
+    if (gen !== docGen) return false;
+    // Time-slice pagination: a long document measured in one synchronous
+    // block froze the UI for seconds on phone CPUs. Yield a macrotask every
+    // 32 steps so the spinner, touch and paint stay alive (native-like).
+    if ((++paginateIter & 31) === 0) {
+      await new Promise((r) => setTimeout(r, 0));
+      if (gen !== docGen) return false;
+    }
     const node = queue[qi];
     if (node.classList?.contains("page-break")) {
       node.remove();
@@ -1878,13 +2155,26 @@ async function openDocHtml(gen) {
     qi++;
     newPage();
   }
-  if (curPage.length || pages.length === 0) pages.push(curPage);
+  if (qi >= queue.length && (curPage.length || pages.length === 0)) {
+    pages.push(curPage);
+    curPage = []; remaining = contentHpx; prevMb = 0; // final page consumed; a resumed call must not push it again
+  }
+  return true;
+  }
 
   // ---- build sheets ----
   const content = $("content");
   content.replaceChildren();
   content.style.setProperty("--page-w", pageWpx + "px");
-  for (const pageNodes of pages) {
+  let sheetIdx = 0;
+  async function buildSheets(fromIdx) {
+  for (let pi = fromIdx; pi < pages.length; pi++) {
+    const pageNodes = pages[pi];
+    // Time-slice DOM construction too (150 pages = one long task otherwise).
+    if ((sheetIdx++ & 7) === 7) {
+      await new Promise((r) => setTimeout(r, 0));
+      if (gen !== docGen) return false;
+    }
     const wrap = document.createElement("div");
     wrap.className = "page-scale-wrap";
     wrap.style.setProperty("--page-h", pageHpx + "px");
@@ -1919,7 +2209,18 @@ async function openDocHtml(gen) {
     wrap.append(sheet);
     content.append(wrap);
   }
+  return true;
+  }
+  // Progressive display: show the first pages now, paginate/build the rest
+  // behind the scenes (spinner off, user can start reading immediately).
+  if (!(await paginateUntil(2))) { measurer.remove(); return; }
+  if (!(await buildSheets(0))) { measurer.remove(); return; }
+  loading(false);
+  updateDocScale();
+  if (!(await paginateUntil(Infinity))) { measurer.remove(); return; }
+  if (!(await buildSheets(sheetIdx))) { measurer.remove(); return; }
   measurer.remove();
+  trackCurrentPage([...content.querySelectorAll(".page-scale-wrap")], "docx");
   saveThumb(makeCoverHtml(coverTitle, coverSnip, `Word · ${pages.length} trang`), true);
   if (cur.restorePos?.page != null) {
     setTimeout(() => document.querySelectorAll(".page-scale-wrap")[cur.restorePos.page]?.scrollIntoView({ behavior: "instant" }), 100);
@@ -2043,11 +2344,11 @@ function attachZoomPan(viewport, inner) {
 
 async function openSlides(gen) {
   showReader(cur.name, fmtSize(cur.size), "PowerPoint");
-  const { ex, id } = await coreOpen(CORE_CODE.pptx, cur.bytes);
-  if (gen !== docGen) return;
-  cur.sessionId = id;
-  const meta = coreJSON(ex, ex.doc_meta(id));
-  const j = coreJSON(ex, ex.doc_text(id));
+  const fac = await coreOpen(CORE_CODE.pptx, cur.bytes);
+  if (gen !== docGen) { fac.close(); return; }
+  cur.facade = fac;
+  const meta = await fac.meta();
+  const j = await fac.textJSON();
   setMeta(`PowerPoint · ${meta.slides} slide`);
   const holder = document.createElement("div");
   const controllers = [];
@@ -2055,8 +2356,12 @@ async function openSlides(gen) {
   const metaSpan = document.createElement("span");
   metaSpan.innerHTML = ' <button type="button" class="tbtn" id="pptxBtnFit">Vừa màn hình</button> <button type="button" class="tbtn" id="pptxBtn100">100%</button> <button type="button" class="tbtn" id="pptxBtnText">Văn bản</button>';
   $("readerMeta").append(metaSpan);
-  (j.slides || []).forEach((h, i) => {
-    const no = document.createElement("p"); no.className = "slide-no"; no.textContent = `Slide ${i + 1}/${j.slides.length}`;
+  $("content").append(holder);
+  const slidesArr = j.slides || [];
+  for (let i = 0; i < slidesArr.length; i++) {
+    const h = slidesArr[i];
+    if ((i & 3) === 3) { await new Promise((r) => setTimeout(r, 0)); if (gen !== docGen) return; }
+    const no = document.createElement("p"); no.className = "slide-no"; no.textContent = `Slide ${i + 1}/${slidesArr.length}`;
     const sec = document.createElement("section"); sec.className = "slide";
     if (j.width && j.height && !h.includes("slide-canvas")) sec.style.aspectRatio = `${j.width} / ${j.height}`;
     sec.innerHTML = h || "<p>(slide trống)</p>";
@@ -2070,8 +2375,7 @@ async function openSlides(gen) {
       controllers.push(attachZoomPan(vp, canvas));
     }
     holder.append(no, sec);
-  });
-  $("content").append(holder);
+  }
   $("pptxBtnFit").onclick = () => controllers.forEach((c) => c.reset());
   $("pptxBtn100").onclick = () => controllers.forEach((c) => {
     const target = j.width ? Math.min(4, Math.max(1, j.width / Math.max(1, c.inner.offsetWidth))) : 2;
@@ -2084,6 +2388,7 @@ async function openSlides(gen) {
     if (on) controllers.forEach((c) => c.reset());
   };
   cur.applyZoom = () => controllers.forEach((c) => c.setScale(cur.zoom || 1));
+  trackCurrentPage([...holder.querySelectorAll("section.slide")], "pptx");
   if (cur.restorePos?.slide != null) {
     const secs = [...holder.querySelectorAll("section.slide")];
     const si = cur.restorePos.slide;
@@ -2116,7 +2421,7 @@ async function openSlides(gen) {
       saveThumb(tc.toDataURL("image/jpeg", 0.72), false);
       }
     } catch {}
-  resolveZipImages(holder, ex, id, gen);
+  resolveZipImages(holder, fac, gen);
 }
 
 /* ================= EPUB ================= */
@@ -2131,10 +2436,10 @@ function normalizeJoin(baseDir, rel) {
 }
 async function openEpub(gen) {
   showReader(cur.name, fmtSize(cur.size), "EPUB");
-  const { ex, id } = await coreOpen(CORE_CODE.epub, cur.bytes);
-  if (gen !== docGen) return;
-  cur.sessionId = id;
-  const j = coreJSON(ex, ex.doc_text(id));
+  const fac = await coreOpen(CORE_CODE.epub, cur.bytes);
+  if (gen !== docGen) { fac.close(); return; }
+  cur.facade = fac;
+  const j = await fac.textJSON();
   const chapters = j.chapters || [];
   setMeta(`EPUB · ${chapters.length} chương`);
   const nav = document.createElement("div"); nav.className = "chapter-nav";
@@ -2163,23 +2468,24 @@ async function openEpub(gen) {
     sanitizeContainer(body);
     // resolve relative images against the chapter's folder in the zip
     const dir = ch.path && ch.path.includes("/") ? ch.path.slice(0, ch.path.lastIndexOf("/")) : "";
-    for (const img of body.querySelectorAll("img")) {
+    await Promise.all([...body.querySelectorAll("img")].map(async (img) => {
       const src = img.getAttribute("src");
       if (src && /\.(wmf|emf)([?#]|$)/i.test(src)) {
         img.replaceWith(makeWmfPlaceholder(src));
-        continue;
+        return;
       }
-      if (!src || /^(data:|https?:|blob:)/i.test(src)) continue;
+      if (!src || /^(data:|https?:|blob:)/i.test(src)) return;
       const path = normalizeJoin(dir, decodeURIComponent(src.split("#")[0]));
       try {
-        const bytes = coreEntry(ex, id, path);
+        const bytes = await fac.entry(path);
         if (bytes.length) {
           const url = URL.createObjectURL(new Blob([bytes], { type: mimeOf(path) }));
           cur.urls.push(url);
           img.src = url;
+          img.decoding = "async";
         }
       } catch {}
-    }
+    }));
     window.scrollTo(0, 0);
   }
   sel.onchange = () => showChapter(Number(sel.value));
@@ -2249,19 +2555,8 @@ async function runSearch() {
     if (kind === "xlsx" && cur?.sheetState) {
       const st = cur.sheetState;
       const ql = q.toLowerCase();
-      const hits = [];
-      for (let s = 0; s < st.sheets.length; s++) {
-        let start = 0;
-        while (true) {
-          const rows = coreJSON(st.ex, st.ex.doc_rows(st.id, s, start, 400));
-          if (!rows.length) break;
-          rows.forEach((row, ri) => row.forEach((c, ci) => {
-            if (String(c).toLowerCase().includes(ql) && hits.length < 60) hits.push({ s, r: start + ri, c });
-          }));
-          start += rows.length;
-          if (hits.length >= 60 || start >= st.sheets[s].stored) break;
-        }
-      }
+      // Scan runs in the core worker — main thread only receives the ≤60 hits.
+      const hits = await st.fac.find(st.sheets, ql);
       $("searchInfo").textContent = hits.length ? `${hits.length} kết quả (tối đa hiển thị 60)` : "Không thấy kết quả";
       for (const h of hits) {
         const b = document.createElement("button");
@@ -2391,6 +2686,27 @@ if ("launchQueue" in window) {
       try { const f = await handle.getFile(); openFile(f); } catch {}
     });
   } catch {}
+}
+
+/* Web Share Target payload (Android share sheet -> Platform Reader) */
+if (new URLSearchParams(location.search).get("shared") === "1") {
+  history.replaceState(null, "", location.pathname + location.hash);
+  (async () => {
+    try {
+      const metaResp = await caches.match("./shared-meta", { ignoreSearch: true });
+      const names = metaResp ? await metaResp.clone().json().catch(() => []) : [];
+      let opened = false;
+      for (let i = 0; i < names.length; i++) {
+        const r = await caches.match("./shared-" + i, { ignoreSearch: true });
+        if (!r) continue;
+        const blob = await (r.clone ? r.clone() : r).blob();
+        const f = new File([blob], names[i] || ("shared-" + i), { type: blob.type || "" });
+        await caches.delete("./shared-" + i, { ignoreSearch: true });
+        if (!opened) { openFile(f); opened = true; }
+      }
+      await caches.delete("./shared-meta", { ignoreSearch: true });
+    } catch {}
+  })();
 }
 
 /* debug/testing hook (harmless in production) */
@@ -2530,5 +2846,20 @@ window.addEventListener("scroll", () => {
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeLibMenu(); });
 renderRecent();
 if ("serviceWorker" in navigator && !SINGLE) {
-  navigator.serviceWorker.register("sw.js").catch(() => {});
+  // Register after first paint so SW install never competes with startup.
+  const regSW = () => navigator.serviceWorker.register("sw.js").catch(() => {});
+  if (document.readyState === "complete") regSW();
+  else addEventListener("load", regSW, { once: true });
+  // Fully offline: if the activation-time extended precache (pdf.js) was
+  // interrupted, ask the SW to finish it when the page is idle & online.
+  const ensureOfflineBundle = async () => {
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const hit = await caches.match("./vendor/pdfjs/pdf.mjs", { ignoreSearch: true });
+      if (!hit && reg && reg.active) reg.active.postMessage({ type: "precache-extended" });
+    } catch {}
+  };
+  if ("requestIdleCallback" in window) requestIdleCallback(ensureOfflineBundle, { timeout: 8000 });
+  else setTimeout(ensureOfflineBundle, 4000);
+  addEventListener("online", ensureOfflineBundle);
 }

@@ -50,7 +50,8 @@ body {
   font-size: 15.5px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
+  /* no text-rendering:optimizeLegibility — it measurably slows layout of
+     long documents on phone CPUs for near-zero gain at reading sizes */
   -webkit-tap-highlight-color: transparent;
 }
 button { font: inherit; color: inherit; }
@@ -675,3 +676,31 @@ body.reader-open #viewMenu { top: 76px; }
 
 @media (min-width: 640px) { .recent-list.gridmode { columns: 3; } }
 @media (min-width: 1024px) { .recent-list.gridmode { columns: 4; } }
+
+/* ---------- perf: no backdrop-filter on touch/small screens ----------
+   Blurring everything scrolling underneath the sticky chrome is the single
+   biggest GPU repaint cost on mid-range phones; near-opaque surfaces look
+   near-identical and composite for free (native-app style). */
+@media (hover: none), (max-width: 768px) {
+  /* cheaper page shadows: large-blur shadows rasterize per page on weak GPUs */
+  :root { --shadow-page: 0 1px 2px rgba(28, 25, 23, .06), 0 4px 14px rgba(28, 25, 23, .10); }
+  html.dark { --shadow-page: 0 1px 2px rgba(0, 0, 0, .4), 0 4px 14px rgba(0, 0, 0, .32); }
+  body.reader-open #topbar,
+  body.reader-open #searchBar,
+  body.reader-open #viewMenu,
+  body.reader-open #readerView .reader-meta,
+  .pin-menu,
+  #loading {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  body.reader-open #topbar { background: color-mix(in srgb, var(--surface) 96%, transparent); }
+  body.reader-open #searchBar, body.reader-open #viewMenu { background: color-mix(in srgb, var(--surface) 97%, transparent); }
+  body.reader-open #readerView .reader-meta { background: color-mix(in srgb, var(--surface) 94%, transparent); }
+  .pin-menu { background: color-mix(in srgb, var(--surface) 96%, transparent); }
+  #loading { background: color-mix(in srgb, var(--bg) 94%, transparent); }
+}
+/* off-screen library cards skip layout/paint entirely while scrolling */
+.recent-list li { content-visibility: auto; contain-intrinsic-size: auto 96px; }
+.recent-list.gridmode li { contain-intrinsic-size: auto 340px; }
+.cont-card { content-visibility: auto; contain-intrinsic-size: auto 150px; }
