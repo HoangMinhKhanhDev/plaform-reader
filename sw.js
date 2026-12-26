@@ -1,4 +1,4 @@
-const CACHE = "docreader-v-5638bb008a1e";
+const CACHE = "docreader-v-0ff25e3ad3bd";
 const PRECACHE = ["./", "./index.html", "./styles.css", "./app.js", "./doccore.js", "./core-worker.js", "./doccore_bg.wasm", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./favicon.ico", "./logo-symbol.png", "./apple-touch-icon.png"];
 const EXTENDED = ["./vendor/pdfjs/pdf.mjs", "./vendor/pdfjs/pdf.worker.mjs"];
 const PRECACHE_SET = new Set(PRECACHE.map((u) => new URL(u, self.registration.scope).href));
@@ -19,11 +19,12 @@ async function precacheExtended() {
   if (missing.length) await putAll(c, missing);
 }
 self.addEventListener("install", (e) => {
-  // Shell at install so the SW activates fast and first paint never waits.
-  // EXTENDED (pdf.js) is fetched right after activation below — app is fully
-  // offline within seconds of first load, like a native bundle.
+  // Shell + extended (pdf.js) in ONE install step: the app is guaranteed
+  // fully offline from the moment the new SW activates — no window where a
+  // PDF open could still need the network. putAll never rejects, so a single
+  // flaky asset cannot brick the update; activation-time retry covers gaps.
   e.waitUntil(
-    caches.open(CACHE).then((c) => putAll(c, PRECACHE)).then(() => self.skipWaiting())
+    caches.open(CACHE).then((c) => putAll(c, PRECACHE.concat(EXTENDED))).then(() => self.skipWaiting())
   );
 });
 self.addEventListener("activate", (e) => {

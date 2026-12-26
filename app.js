@@ -697,23 +697,22 @@ function ensureWorker() {
   coreWorkerReady.catch(() => { coreWorkerReady = null; coreWorker = null; });
   return coreWorkerReady;
 }
+async function gunzipB64(b64) {
+  const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  if (typeof DecompressionStream !== "function") throw new Error("Trình duyệt này không giải nén được lõi tích hợp trong file. Hãy dùng bản PWA (link) thay thế.");
+  const ds = new DecompressionStream("gzip");
+  const readPromise = new Response(ds.readable).arrayBuffer();
+  const w = ds.writable.getWriter();
+  await w.write(bin); await w.close();
+  return new Uint8Array(await readPromise);
+}
 /* In-page instance: single-file build, or fallback when the Worker cannot boot. */
 async function loadSyncCore() {
   if (coreEx) return coreEx;
   if (!corePromise) {
     corePromise = (async () => {
       if (SINGLE) {
-        const bin = Uint8Array.from(atob(window.__WASM_GZ_B64__), (c) => c.charCodeAt(0));
-        let bytes;
-        if (typeof DecompressionStream === "function") {
-          const ds = new DecompressionStream("gzip");
-          const readPromise = new Response(ds.readable).arrayBuffer();
-          const w = ds.writable.getWriter();
-          await w.write(bin); await w.close();
-          bytes = new Uint8Array(await readPromise);
-        } else {
-          throw new Error("Trình duyệt này không giải nén được lõi tích hợp trong file. Hãy dùng bản PWA (link) thay thế.");
-        }
+        const bytes = await gunzipB64(window.__WASM_GZ_B64__);
         coreEx = await window.__initCore(bytes);
       } else {
         const glue = await import("./doccore.js");
@@ -814,7 +813,17 @@ async function coreOpen(kindCode, bytes) {
       const p = coreWrite(ex, nb);
       const packed = ex.doc_entry(id, p, nb.length);
       ex.doc_free(p, nb.length);
-      return unpack(ex, packed);
+      let bytes = unpack(ex, packed);
+      if (/\.wmf$/i.test(name) && bytes.length && typeof ex.doc_wmf_svg === "function") {
+        try {
+          const wp = coreWrite(ex, bytes);
+          const sp = ex.doc_wmf_svg(wp, bytes.length);
+          ex.doc_free(wp, bytes.length);
+          const svg = coreStr(ex, sp);
+          bytes = svg ? new TextEncoder().encode(svg) : new Uint8Array(0);
+        } catch { bytes = new Uint8Array(0); }
+      }
+      return bytes;
     },
     close() { if (!fac.closed) { fac.closed = true; try { ex.doc_close(id); } catch {} } },
   };
@@ -849,6 +858,10 @@ function mimeOf(path) {
   const ext = (path.split(".").pop() || "").toLowerCase();
   return MIME[ext] || "application/octet-stream";
 }
+/* .wmf entries come back from the core already converted to SVG bytes. */
+function blobTypeFor(path) {
+  return /\.wmf$/i.test(path) ? "image/svg+xml" : mimeOf(path);
+}
 function makeWmfPlaceholder(path, w, h) {
   const d = document.createElement("div");
   const tall = h && h > 48;
@@ -868,7 +881,7 @@ async function resolveZipImages(container, fac, gen) {
     if (gen !== docGen) return;
     const jobs = imgs.slice(b, b + 24).map(async (img) => {
       const path = img.getAttribute("data-zip");
-      if (/\.(wmf|emf)$/i.test(path)) {
+      if (/\.emf$/i.test(path)) {
         const ph = makeWmfPlaceholder(path, parseFloat(img.style.width) || 0, parseFloat(img.style.height) || 0);
         if (img.style.width) ph.style.width = img.style.width;
         if (img.style.height) ph.style.height = img.style.height;
@@ -878,12 +891,21 @@ async function resolveZipImages(container, fac, gen) {
       }
       try {
         const bytes = await fac.entry(path);
-        if (!bytes.length) { img.remove(); return; }
-        const url = URL.createObjectURL(new Blob([bytes], { type: mimeOf(path) }));
+        if (!bytes.length) {
+          // WMF that could not be converted (or missing entry): placeholder box
+          // beats a broken-image icon; other formats keep the old remove.
+          if (/\.wmf$/i.test(path)) img.replaceWith(makeWmfPlaceholder(path, parseFloat(img.style.width) || 0, parseFloat(img.style.height) || 0));
+          else img.remove();
+          return;
+        }
+        const url = URL.createObjectURL(new Blob([bytes], { type: blobTypeFor(path) }));
         cur?.urls.push(url);
         img.src = url;
         img.decoding = "async";
-      } catch { img.remove(); }
+      } catch {
+        if (/\.wmf$/i.test(path)) img.replaceWith(makeWmfPlaceholder(path, parseFloat(img.style.width) || 0, parseFloat(img.style.height) || 0));
+        else img.remove();
+      }
     });
     await Promise.all(jobs);
     if (b + 24 < imgs.length) await nextFrame();
@@ -918,8 +940,15 @@ function detectKind(name, bytes) {
   return byExt || "unknown";
 }
 function decodeDocText(bytes) {
-  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
-  catch { try { return new TextDecoder("windows-1258").decode(bytes); } catch { return new TextDecoder("utf-8").decode(bytes); } }
+  // UTF-16 BOM (Excel "Unicode Text" exports) before the UTF-8 attempt.
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    try { return new TextDecoder("utf-16le").decode(bytes).replace(/^\uFEFF/, ""); } catch {}
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    try { return new TextDecoder("utf-16be").decode(bytes).replace(/^\uFEFF/, ""); } catch {}
+  }
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/^\uFEFF/, ""); }
+  catch { try { return new TextDecoder("windows-1258").decode(bytes).replace(/^\uFEFF/, ""); } catch { return new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, ""); } }
 }
 
 /* ================= sanitize ================= */
@@ -1126,41 +1155,112 @@ function openTextLike(kind, bytes) {
   $("content").append(wrap);
   restoreScrollY();
 }
-function csvParse(text) {
-  const rows = []; let row = [], cell = "", q = false, i = 0;
-  const push = () => { row.push(cell); cell = ""; };
-  while (i < text.length) {
-    const c = text[i];
-    if (q) {
-      if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i += 2; continue; } q = false; i++; continue; }
-      cell += c; i++; continue;
+function csvDelimiter(text) {
+  // Sniff , ; TAB | on the first lines (quoted spans ignored); most frequent wins.
+  const lines = text.split(/\r\n|\r|\n/).slice(0, 30).filter((l) => l.trim());
+  if (!lines.length) return ",";
+  const candidates = [",", ";", "\t", "|"];
+  let best = ",", bestScore = -1;
+  for (const d of candidates) {
+    let total = 0;
+    const perLine = [];
+    for (const line of lines) {
+      const bare = line.replace(/"(?:[^"]|"")*"/g, "");
+      const n = bare.split(d).length - 1;
+      perLine.push(n); total += n;
     }
-    if (c === '"') { q = true; i++; continue; }
-    if (c === ",") { push(); i++; continue; }
-    if (c === "\r") { i++; continue; }
-    if (c === "\n") { push(); rows.push(row); row = []; i++; continue; }
-    cell += c; i++;
+    // Consistency bonus: lines agreeing on the modal field count.
+    const counts = new Map();
+    for (const n of perLine) counts.set(n, (counts.get(n) || 0) + 1);
+    const modal = Math.max(0, ...counts.values());
+    const score = total + modal * 2;
+    if (score > bestScore) { bestScore = score; best = d; }
   }
-  if (cell.length || row.length) { push(); rows.push(row); }
-  return rows.filter((r) => r.some((c) => c.trim() !== ""));
+  return best;
 }
-function csvTable(text) {
-  const wrap = document.createElement("div"); wrap.className = "sheet-wrap";
+function csvParse(text, delim) {
+  const d = delim || csvDelimiter(text);
+  const src = String(text).replace(/^\uFEFF/, "");
+  const rows = []; let row = [], cell = "", q = false, quotedCell = false;
+  const pushCell = () => { row.push(cell); cell = ""; quotedCell = false; };
+  const pushRow = () => { pushCell(); rows.push(row); row = []; };
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (q) {
+      if (c === '"') {
+        if (src[i + 1] === '"') { cell += '"'; i++; continue; }
+        q = false; continue;
+      }
+      cell += c; continue;
+    }
+    if (c === '"' && cell === "" && !quotedCell) { q = true; quotedCell = true; continue; }
+    if (c === d) { pushCell(); continue; }
+    if (c === "\r") { if (src[i + 1] === "\n") i++; pushRow(); continue; }
+    if (c === "\n") { pushRow(); continue; }
+    cell += c;
+  }
+  if (cell.length || quotedCell || row.length) pushRow();
+  return rows.filter((r) => r.some((c) => String(c).trim() !== ""));
+}
+const CSV_MAX_COLS = 256, CSV_CHUNK = 250;
+function isCsvNumeric(t) {
+  let s = String(t).trim().replace(/^[(\[]/, "").replace(/[)\]]$/, "");
+  s = s.replace(/^[₫$€£¥]+/, "").replace(/[₫$€£¥%]+$/, "").replace(/\s/g, "");
+  return /^-?[\d\.,]+$/.test(s) && /\d/.test(s);
+}
+function csvTableRows(rows, delimLabel) {
+  const wrap = document.createElement("div"); wrap.className = "sheet-inner-wrap";
+  const maxCols = Math.max(1, ...rows.map((r) => r.length));
+  const showCols = Math.min(maxCols, CSV_MAX_COLS);
+  const note = document.createElement("p");
+  note.className = "hint csv-note";
+  note.textContent = `${rows.length} dòng · ${maxCols} cột · phân cách “${delimLabel === "\t" ? "Tab" : delimLabel}”${rows.length > CSV_CHUNK ? " · cuộn để tải thêm" : ""}${maxCols > showCols ? ` · chỉ hiển thị ${showCols} cột đầu` : ""}`;
+  const scroll = document.createElement("div"); scroll.className = "sheet-wrap";
   const table = document.createElement("table"); table.className = "grid";
-  const rows = csvParse(text).slice(0, 5000);
   const thead = document.createElement("thead"), tbody = document.createElement("tbody");
   table.append(thead, tbody);
-  rows.forEach((r, ri) => {
+  const sentinel = document.createElement("div");
+  scroll.append(table, sentinel);
+  wrap.append(note, scroll);
+  // Header (first row) as sticky thead.
+  if (rows.length) {
     const tr = document.createElement("tr");
-    r.slice(0, 64).forEach((c) => {
-      const cellEl = document.createElement(ri === 0 ? "th" : "td");
-      cellEl.textContent = c; cellEl.title = c;
-      tr.append(cellEl);
+    rows[0].slice(0, showCols).forEach((c) => {
+      const th = document.createElement("th"); th.textContent = c; th.title = c; tr.append(th);
     });
-    (ri === 0 ? thead : tbody).append(tr);
-  });
-  wrap.append(table);
+    thead.append(tr);
+  }
+  let loaded = 0;
+  const loadMore = () => {
+    if (loaded >= rows.length) { sentinel.remove(); return; }
+    const frag = document.createDocumentFragment();
+    const end = Math.min(rows.length, loaded + CSV_CHUNK);
+    for (let ri = loaded; ri < end; ri++) {
+      if (ri === 0) continue; // header already in thead
+      const tr = document.createElement("tr");
+      rows[ri].slice(0, showCols).forEach((c) => {
+        const td = document.createElement("td");
+        td.textContent = c; td.title = c;
+        if (isCsvNumeric(c)) td.className = "csv-num";
+        tr.append(td);
+      });
+      frag.append(tr);
+    }
+    tbody.append(frag);
+    loaded = end;
+    if (loaded >= rows.length) sentinel.remove();
+  };
+  sentinel.dataset.csvSentinel = "1";
+  // Chunked rendering: no silent row cap (previously sliced to 5000 rows × 64 cols).
+  const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) loadMore(); }, { root: scroll, rootMargin: "800px" });
+  trackObserver(io);
+  io.observe(sentinel);
+  loadMore();
   return wrap;
+}
+function csvTable(text) {
+  const d = csvDelimiter(text);
+  return csvTableRows(csvParse(text, d), d);
 }
 function inlineMd(s) {
   return esc(s)
@@ -1251,19 +1351,116 @@ function renderRtf(bytes) {
 }
 
 /* ================= PDF (pdf.js lazy) ================= */
+// Compatibility polyfills for the bundled pdf.js on older Android WebViews.
+// One source of truth: evaluated here for the main thread and prepended to
+// the pdf.js worker wrapper (workers run in their own realm).
+const PDF_POLYFILL_SRC = `
+if (typeof Uint8Array !== "undefined" && !Uint8Array.prototype.toHex) {
+  Uint8Array.prototype.toHex = function (options) {
+    const start = (options && options.byteOffset) || 0;
+    const len = options && typeof options.byteLength === "number" ? options.byteLength : this.length - start;
+    let out = "";
+    for (let i = start; i < start + len; i++) out += this[i].toString(16).padStart(2, "0");
+    return out;
+  };
+}
+if (typeof Uint8Array !== "undefined" && !Uint8Array.fromBase64) {
+  Uint8Array.fromBase64 = function (str) {
+    const bin = atob(str);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  };
+}
+if (typeof Promise !== "undefined" && !Promise.withResolvers) {
+  Promise.withResolvers = function () {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+}
+if (typeof Promise !== "undefined" && !Promise.try) {
+  Promise.try = function (fn, ...args) {
+    return new Promise((resolve) => resolve(fn(...args)));
+  };
+}
+if (typeof Map !== "undefined" && !Map.prototype.getOrInsertComputed) {
+  Map.prototype.getOrInsert = function (key, defaultValue) {
+    if (!this.has(key)) this.set(key, defaultValue);
+    return this.get(key);
+  };
+  Map.prototype.getOrInsertComputed = function (key, callback) {
+    if (!this.has(key)) this.set(key, callback(key));
+    return this.get(key);
+  };
+}
+if (typeof Array !== "undefined" && !Array.prototype.findLast) {
+  Array.prototype.findLast = function (pred) {
+    for (let i = this.length - 1; i >= 0; i--) if (pred(this[i], i, this)) return this[i];
+    return undefined;
+  };
+}
+if (typeof WeakMap !== "undefined" && !WeakMap.prototype.getOrInsertComputed) {
+  WeakMap.prototype.getOrInsert = function (key, defaultValue) {
+    if (!this.has(key)) this.set(key, defaultValue);
+    return this.get(key);
+  };
+  WeakMap.prototype.getOrInsertComputed = function (key, callback) {
+    if (!this.has(key)) this.set(key, callback(key));
+    return this.get(key);
+  };
+}
+if (typeof Array !== "undefined" && !Array.prototype.toSpliced) {
+  Array.prototype.toSpliced = function (start, deleteCount, ...items) {
+    const copy = this.slice();
+    copy.splice(start, deleteCount, ...items);
+    return copy;
+  };
+}
+`;
+try { new Function(PDF_POLYFILL_SRC)(); } catch {}
+function pdfWorkerSrc(realWorkerUrl) {
+  // The pdf.js worker runs in its own realm, so main-thread polyfills do not
+  // apply there; wrap it in a blob module that installs them first.
+  let abs = realWorkerUrl;
+  try { abs = new URL(realWorkerUrl, location.href).href; } catch {}
+  const code = PDF_POLYFILL_SRC + "\nimport " + JSON.stringify(abs) + ";\n";
+  return URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+}
+let pdfJsPromise = null;
 async function loadPdfJs() {
-  const urls = ["./vendor/pdfjs/pdf.mjs"]; // bundled locally — no network dependency
-  let lastErr = null;
-  for (const u of urls) {
-    try {
-      const mod = await import(u);
-      const worker = u.includes("vendor") ? "./vendor/pdfjs/pdf.worker.mjs" : u.replace("pdf.mjs", "pdf.worker.mjs");
-      mod.GlobalWorkerOptions.workerSrc = worker;
+  if (pdfJsPromise) return pdfJsPromise;
+  pdfJsPromise = (async () => {
+    // Single-file build: pdf.js is embedded (gzip+base64) and served from
+    // blob URLs, so PDF page rendering works fully offline with no server.
+    if (SINGLE && window.__PDFJS_GZ_B64__ && window.__PDFJS_WORKER_GZ_B64__) {
+      const [pdfBytes, workerBytes] = await Promise.all([gunzipB64(window.__PDFJS_GZ_B64__), gunzipB64(window.__PDFJS_WORKER_GZ_B64__)]);
+      const pdfUrl = URL.createObjectURL(new Blob([pdfBytes], { type: "text/javascript" }));
+      // Inline the worker source into the wrapper blob (it has no imports):
+      // nested blob imports fail on file:// opaque origins.
+      const workerText = new TextDecoder().decode(workerBytes);
+      const workerWrap = new Blob([PDF_POLYFILL_SRC + "\n" + workerText], { type: "text/javascript" });
+      const workerUrl = URL.createObjectURL(workerWrap);
+      const mod = await import(pdfUrl);
+      mod.GlobalWorkerOptions.workerSrc = workerUrl;
       try { localStorage.setItem("reader-pdf-seen", "1"); } catch {}
       return mod;
-    } catch (e) { lastErr = e; }
-  }
-  throw lastErr || new Error("Không tải được bộ đọc PDF");
+    }
+    const urls = ["./vendor/pdfjs/pdf.mjs"]; // bundled locally — no network dependency
+    let lastErr = null;
+    for (const u of urls) {
+      try {
+        const mod = await import(u);
+        const worker = u.includes("vendor") ? "./vendor/pdfjs/pdf.worker.mjs" : u.replace("pdf.mjs", "pdf.worker.mjs");
+        mod.GlobalWorkerOptions.workerSrc = pdfWorkerSrc(worker);
+        try { localStorage.setItem("reader-pdf-seen", "1"); } catch {}
+        return mod;
+      } catch (e) { lastErr = e; }
+    }
+    throw lastErr || new Error("Không tải được bộ đọc PDF");
+  })();
+  pdfJsPromise.catch(() => { pdfJsPromise = null; });
+  return pdfJsPromise;
 }
 async function openPdf(gen) {
   showReader(cur.name, fmtSize(cur.size), "PDF");
@@ -1514,7 +1711,15 @@ async function openPdf(gen) {
           rendered.delete(pp);
         }
       }
-    } catch { /* keep placeholder */ }
+    } catch (e) {
+      // No silent blank pages: surface the failure on the page itself.
+      if (epoch === pdfEpoch && gen === docGen && !el.wrap.querySelector(".pdf-error")) {
+        const err = document.createElement("div");
+        err.className = "pdf-error";
+        err.textContent = `Không hiển thị được trang ${p}` + (e && e.message ? `: ${e.message}` : "");
+        el.wrap.append(err);
+      }
+    }
   }
 
   // Bounded render queue (2 in flight): fast scroll no longer launches a
@@ -1674,6 +1879,17 @@ async function renderSheet(idx) {
   }
   const rowHeights = new Map((info.rowHeights || []).map(([r, h]) => [r, h]));
   const freezeRows = (info.freeze && info.freeze[0]) || 0;
+  const freezeCols = (info.freeze && info.freeze[1]) || 0;
+  const colPxOf = (cc) => { const w = (info.colWidths && info.colWidths[cc]) || 0; return w > 0 ? Math.min(560, Math.max(14, w * 7 + 5)) : 64; };
+  // Visible columns before the freeze boundary get a sticky left offset.
+  const frozenLeft = new Map();
+  {
+    let acc = 38; // row-number gutter
+    for (const c of visibleCols) {
+      if (c < freezeCols) frozenLeft.set(c, acc);
+      acc += colPxOf(c);
+    }
+  }
 
   const wrap = document.createElement("div"); wrap.className = "sheet-wrap";
   const table = document.createElement("table"); table.className = "grid";
@@ -1715,6 +1931,7 @@ async function renderSheet(idx) {
       let s = "", n = c;
       do { s = String.fromCharCode(65 + (n % 26)) + s; n = Math.floor(n / 26) - 1; } while (n >= 0);
       th.textContent = s;
+      if (frozenLeft.has(c)) { th.className = "frozencol"; th.style.left = frozenLeft.get(c) + "px"; }
       tr.append(th);
     }
     thead.append(tr);
@@ -1752,7 +1969,11 @@ async function renderSheet(idx) {
     styleCache.set(code, css);
     return css;
   }
-  const isNumericText = (t) => /^-?[\d]{1,3}(,\d{3})*(\.\d+)?%?$/.test(t) || /^-?\d+(\.\d+)?$/.test(t);
+  const isNumericText = (t) => {
+    let s = String(t).trim().replace(/^[(\[]/, "").replace(/[)\]]$/, "");
+    s = s.replace(/^[₫$€£¥]+/, "").replace(/[₫$€£¥%]+$/, "").replace(/\s/g, "");
+    return /^-?[\d\.,]+$/.test(s) && /\d/.test(s);
+  };
 
   function applyFrozen() {
     if (!freezeRows) return;
@@ -1771,6 +1992,7 @@ async function renderSheet(idx) {
   }
 
   const CHUNK = 250;
+  let repositionSheetImages = null;
   async function loadMore() {
     if (gen !== docGen || st.idx !== idx) return;
     const start = st.loaded;
@@ -1819,6 +2041,7 @@ async function renderSheet(idx) {
         let css = "";
         if (code) css = styleCss(code);
         if ((!code || !code.includes("al:")) && isNumericText(text)) css += "text-align:right;";
+        if (frozenLeft.has(c)) { attrs += ' class="frozencol"'; css += `left:${frozenLeft.get(c)}px;`; }
         if (css) attrs += ` style="${esc(css)}"`;
         if (richHtml || text) attrs += ` title="${esc(text)}"`;
         // (text overflow into empty neighbours handled via colspan above)
@@ -1833,54 +2056,74 @@ async function renderSheet(idx) {
       if (u) saveThumb(u, false);
     }
     applyFrozen();
+    repositionSheetImages?.();
     if (st.loaded >= info.stored) sentinel.remove();
   }
   const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) loadMore(); }, { root: wrap, rootMargin: "800px" });
   trackObserver(io);
   io.observe(sentinel);
   await loadMore();
-  // embedded sheet images (drawings) positioned over the anchor cells
+  // embedded sheet images: positioned over anchor cells, repositioned after
+  // every chunk loads so anchors beyond the first chunk land correctly.
   if (info.images?.length) {
     const theadH = thead.offsetHeight || 30;
     const colPx = (cc) => { const w = (info.colWidths && info.colWidths[cc]) || 0; return w > 0 ? Math.min(560, Math.max(14, w * 7 + 5)) : 64; };
     const rowPx = (rr) => { const hh = rowHeights.get(rr); return hh ? hh * 1.333 : 20; };
     const cumCol = (c) => { let sum = 38; for (let i = 0; i < c; i++) sum += colPx(i); return sum; };
     const cumRow = (r) => { let sum = theadH; for (let i = 0; i < r; i++) sum += rowPx(i); return sum; };
-    for (const im of info.images) {
-      const [c, r, ox, oy, wEmu, hEmu, tc, tr, tox, toy, path] = im;
-      const anchorCell = tbody.rows[r]?.cells[colPos.get(c) + 1];
-      const x = (anchorCell ? anchorCell.offsetLeft : cumCol(c)) + (ox || 0) / 9525;
-      const y = (anchorCell ? anchorCell.offsetTop : cumRow(r)) + (oy || 0) / 9525;
-      let w, h;
-      if (tc >= 0) {
-        const endCell = tbody.rows[tr]?.cells[colPos.get(tc) + 1];
-        const x2 = (endCell ? endCell.offsetLeft : cumCol(tc)) + (tox || 0) / 9525;
-        const y2 = (endCell ? endCell.offsetTop : cumRow(tr)) + (toy || 0) / 9525;
-        w = Math.max(10, x2 - x); h = Math.max(10, y2 - y);
+    const records = info.images.map((im) => ({ im, el: null, gone: false }));
+    repositionSheetImages = () => {
+      for (const rec of records) {
+        if (rec.gone) continue;
+        const [c, r, ox, oy, wEmu, hEmu, tc, tr, tox, toy, path] = rec.im;
+        const anchorCell = tbody.rows[r]?.cells[colPos.get(c) + 1];
+        const x = (anchorCell ? anchorCell.offsetLeft : cumCol(c)) + (ox || 0) / 9525;
+        const y = (anchorCell ? anchorCell.offsetTop : cumRow(r)) + (oy || 0) / 9525;
+        let w, h;
+        if (tc >= 0) {
+          const endCell = tbody.rows[tr]?.cells[colPos.get(tc) + 1];
+          const x2 = (endCell ? endCell.offsetLeft : cumCol(tc)) + (tox || 0) / 9525;
+          const y2 = (endCell ? endCell.offsetTop : cumRow(tr)) + (toy || 0) / 9525;
+          w = Math.max(10, x2 - x); h = Math.max(10, y2 - y);
+        } else { w = Math.max(10, (wEmu || 0) / 9525); h = Math.max(10, (hEmu || 0) / 9525); }
+        if (!rec.el) {
+          if (/\.emf$/i.test(path)) {
+            const ph = makeWmfPlaceholder(path, w, h);
+            ph.style.position = "absolute";
+            sheetInner.append(ph);
+            rec.el = ph;
+          } else {
+            const imEl = document.createElement("img");
+            imEl.className = "sheet-img";
+            imEl.alt = "";
+            sheetInner.append(imEl);
+            rec.el = imEl;
+            (async () => {
+              try {
+                const bytes = await st.fac.entry(path);
+                if (!bytes.length) {
+                  if (/\.wmf$/i.test(path) && rec.el === imEl) {
+                    const ph = makeWmfPlaceholder(path, w, h);
+                    ph.style.position = "absolute"; ph.style.left = x + "px"; ph.style.top = y + "px";
+                    imEl.replaceWith(ph); rec.el = ph;
+                  } else { imEl.remove(); rec.gone = true; }
+                  return;
+                }
+                const url = URL.createObjectURL(new Blob([bytes], { type: blobTypeFor(path) }));
+                cur.urls.push(url);
+                imEl.src = url;
+              } catch { imEl.remove(); rec.gone = true; }
+            })();
+          }
+        }
+        rec.el.style.left = x + "px"; rec.el.style.top = y + "px";
+        if (!/\.emf$/i.test(path)) { rec.el.style.width = w + "px"; rec.el.style.height = h + "px"; }
+        rec.el.style.position = "absolute";
+        rec.el.style.zIndex = "2";
+        if (rec.el.tagName === "IMG") rec.el.style.objectFit = "fill";
       }
-      else { w = Math.max(10, (wEmu || 0) / 9525); h = Math.max(10, (hEmu || 0) / 9525); }
-      if (/\.(wmf|emf)$/i.test(path)) {
-        const ph = makeWmfPlaceholder(path, w, h);
-        ph.style.position = "absolute";
-        ph.style.left = x + "px"; ph.style.top = y + "px";
-        sheetInner.append(ph);
-        continue;
-      }
-      const imEl = document.createElement("img");
-      imEl.className = "sheet-img";
-      imEl.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:${w}px;height:${h}px;object-fit:fill;z-index:2;`;
-      imEl.alt = "";
-      sheetInner.append(imEl);
-      (async () => {
-        try {
-          const bytes = await st.fac.entry(path);
-          if (!bytes.length) { imEl.remove(); return; }
-          const url = URL.createObjectURL(new Blob([bytes], { type: mimeOf(path) }));
-          cur.urls.push(url);
-          imEl.src = url;
-        } catch { imEl.remove(); }
-      })();
-    }
+    };
+    repositionSheetImages();
   }
   if (!cur._restoredSheet) {
     cur._restoredSheet = true;
@@ -1929,12 +2172,24 @@ async function openDocHtml(gen) {
   let meta = {};
   try { meta = await fac.meta(); } catch {}
   const pt2px = (v) => (v || 72) * 96 / 72;
-  const pageWpt = meta.pageWpt || 595, pageHpt = meta.pageHpt || 842;
-  const mT = pt2px(meta.marginTop ?? 72), mR = pt2px(meta.marginRight ?? 72);
-  const mB = pt2px(meta.marginBottom ?? 72), mL = pt2px(meta.marginLeft ?? 72);
-  const pageWpx = pt2px(pageWpt), pageHpx = pt2px(pageHpt);
-  const contentWpx = Math.max(200, pageWpx - mL - mR);
-  const contentHpx = Math.max(200, pageHpx - mT - mB);
+  const sectsRaw = (meta.sections && meta.sections.length) ? meta.sections : [meta];
+  const geoms = sectsRaw.map((s) => {
+    const gPageWpx = pt2px(s.pageWpt || 595), gPageHpx = pt2px(s.pageHpt || 842);
+    const gMT = pt2px(s.marginTop ?? 72), gMR = pt2px(s.marginRight ?? 72);
+    const gMB = pt2px(s.marginBottom ?? 72), gML = pt2px(s.marginLeft ?? 72);
+    return {
+      pageWpx: gPageWpx, pageHpx: gPageHpx, mT: gMT, mR: gMR, mB: gMB, mL: gML,
+      contentWpx: Math.max(200, gPageWpx - gML - gMR),
+      contentHpx: Math.max(200, gPageHpx - gMT - gMB),
+      headerDist: pt2px(s.headerDist ?? 36), footerDist: pt2px(s.footerDist ?? 36),
+    };
+  });
+  // Active-section geometry (mutated at section breaks during pagination).
+  let pageWpt = sectsRaw[0].pageWpt || 595, pageHpt = sectsRaw[0].pageHpt || 842;
+  let mT = geoms[0].mT, mR = geoms[0].mR, mB = geoms[0].mB, mL = geoms[0].mL;
+  let pageWpx = geoms[0].pageWpx, pageHpx = geoms[0].pageHpx;
+  let contentWpx = geoms[0].contentWpx, contentHpx = geoms[0].contentHpx;
+  let curSect = 0;
 
   const measurer = document.createElement("div");
   measurer.className = "doc-body pagemeasure";
@@ -1953,13 +2208,23 @@ async function openDocHtml(gen) {
 
   const coverTitle = measurer.querySelector("h1, h2")?.textContent?.trim() || cur.name.replace(/\.[^.]+$/, "");
   const coverSnip = measurer.querySelector("p")?.textContent?.trim().slice(0, 220) || "";
-  const headerEl = measurer.querySelector(".doc-header");
-  const footerEl = measurer.querySelector(".doc-footer");
-  measurer.querySelectorAll(".doc-header, .doc-footer").forEach((e) => e.remove());
-  const headerH = headerEl ? headerEl.offsetHeight : 0;
-  const footerH = footerEl ? footerEl.offsetHeight : 0;
+  // Per-section header/footer elements (removed from flow, cloned per page).
+  const hfBySect = {};
+  measurer.querySelectorAll(".doc-header, .doc-footer").forEach((e) => {
+    const si = Number(e.dataset.sect || 0);
+    const key = e.classList.contains("doc-header") ? "header" : "footer";
+    const h = e.offsetHeight || 0;
+    e.remove();
+    if (!hfBySect[si]) hfBySect[si] = {};
+    hfBySect[si][key] = e;
+    hfBySect[si][key + "H"] = h;
+  });
+  const headerEl = hfBySect[0]?.header || null;
+  const footerEl = hfBySect[0]?.footer || null;
+  const headerH = hfBySect[0]?.headerH || 0;
+  const footerH = hfBySect[0]?.footerH || 0;
 
-  const metricCache = new WeakMap();
+  let metricCache = new WeakMap();
   function metrics(el) {
     if (metricCache.has(el)) return metricCache.get(el);
     if (!measurer.contains(el)) measurer.append(el);
@@ -2090,8 +2355,10 @@ async function openDocHtml(gen) {
 
   const queue = [...measurer.children];
   const pages = [];
+  const pageSects = [];
+  let pageSectStart = 0;
   let curPage = [], remaining = contentHpx, prevMb = 0;
-  const newPage = () => { pages.push(curPage); curPage = []; remaining = contentHpx; prevMb = 0; };
+  const newPage = () => { pages.push(curPage); pageSects.push(pageSectStart); curPage = []; remaining = contentHpx; prevMb = 0; };
 
   let qi = 0;
   let paginateIter = 0;
@@ -2114,13 +2381,27 @@ async function openDocHtml(gen) {
       if (curPage.length) newPage();
       qi++; continue;
     }
+    if (node.classList?.contains("section-break")) {
+      node.remove();
+      if (curPage.length) newPage();
+      curSect = Math.min(curSect + 1, geoms.length - 1);
+      pageSectStart = curSect;
+      const g = geoms[curSect];
+      pageWpx = g.pageWpx; pageHpx = g.pageHpx;
+      mT = g.mT; mR = g.mR; mB = g.mB; mL = g.mL;
+      contentWpx = g.contentWpx; contentHpx = g.contentHpx;
+      measurer.style.width = contentWpx + "px";
+      metricCache = new WeakMap();
+      remaining = contentHpx; prevMb = 0;
+      qi++; continue;
+    }
     if (!measurer.contains(node)) measurer.append(node);
     const m = metrics(node);
     const spaceBefore = curPage.length === 0 ? m.mt : Math.max(prevMb, m.mt);
     if (spaceBefore + m.h <= remaining + 1) {
       if (node.classList?.contains("keep-next") && curPage.length && qi + 1 < queue.length) {
         const nextNode = queue[qi + 1];
-        if (nextNode && !nextNode.classList?.contains("page-break")) {
+        if (nextNode && !nextNode.classList?.contains("page-break") && !nextNode.classList?.contains("section-break")) {
           if (!measurer.contains(nextNode)) measurer.append(nextNode);
           const nm = metrics(nextNode);
           const needNext = Math.max(m.mb, nm.mt) + nm.h;
@@ -2156,7 +2437,7 @@ async function openDocHtml(gen) {
     newPage();
   }
   if (qi >= queue.length && (curPage.length || pages.length === 0)) {
-    pages.push(curPage);
+    pages.push(curPage); pageSects.push(pageSectStart);
     curPage = []; remaining = contentHpx; prevMb = 0; // final page consumed; a resumed call must not push it again
   }
   return true;
@@ -2165,11 +2446,14 @@ async function openDocHtml(gen) {
   // ---- build sheets ----
   const content = $("content");
   content.replaceChildren();
-  content.style.setProperty("--page-w", pageWpx + "px");
+  content.style.setProperty("--page-w", geoms[0].pageWpx + "px");
+  const builtMeta = []; // {wrap, pageWpx} per built page, for per-page scaling
   let sheetIdx = 0;
   async function buildSheets(fromIdx) {
   for (let pi = fromIdx; pi < pages.length; pi++) {
     const pageNodes = pages[pi];
+    const g = geoms[pageSects[pi] || 0] || geoms[0];
+    const hf = hfBySect[pageSects[pi] || 0] || {};
     // Time-slice DOM construction too (150 pages = one long task otherwise).
     if ((sheetIdx++ & 7) === 7) {
       await new Promise((r) => setTimeout(r, 0));
@@ -2177,12 +2461,13 @@ async function openDocHtml(gen) {
     }
     const wrap = document.createElement("div");
     wrap.className = "page-scale-wrap";
-    wrap.style.setProperty("--page-h", pageHpx + "px");
+    wrap.style.setProperty("--page-w", g.pageWpx + "px");
+    wrap.style.setProperty("--page-h", g.pageHpx + "px");
     const sheet = document.createElement("div");
     sheet.className = "page-sheet";
-    sheet.style.width = pageWpx + "px";
-    sheet.style.height = pageHpx + "px";
-    sheet.style.padding = `${mT}px ${mR}px ${mB}px ${mL}px`;
+    sheet.style.width = g.pageWpx + "px";
+    sheet.style.height = g.pageHpx + "px";
+    sheet.style.padding = `${g.mT}px ${g.mR}px ${g.mB}px ${g.mL}px`;
     const inner = document.createElement("div");
     inner.className = "doc-body paged";
     inner.style.fontFamily = measurer.style.fontFamily;
@@ -2190,24 +2475,28 @@ async function openDocHtml(gen) {
     inner.style.lineHeight = "1.35";
     for (const n of pageNodes) inner.append(n);
     sheet.append(inner);
-    if (headerEl) {
-      const hc = headerEl.cloneNode(true);
+    if (hf.header) {
+      const hc = hf.header.cloneNode(true);
       hc.className = "page-hf";
-      hc.style.top = Math.max(2, (mT - headerH) / 2) + "px";
-      hc.style.left = mL + "px";
-      hc.style.width = contentWpx + "px";
+      hc.style.top = Math.max(2, (g.headerDist || Math.max(2, (g.mT - (hf.headerH || 0)) / 2)) ) + "px";
+      hc.style.left = g.mL + "px";
+      hc.style.width = g.contentWpx + "px";
       sheet.append(hc);
     }
-    if (footerEl) {
-      const fc = footerEl.cloneNode(true);
+    if (hf.footer) {
+      const fc = hf.footer.cloneNode(true);
       fc.className = "page-hf";
-      fc.style.bottom = Math.max(2, (mB - footerH) / 2) + "px";
-      fc.style.left = mL + "px";
-      fc.style.width = contentWpx + "px";
+      fc.style.bottom = Math.max(2, (g.footerDist || Math.max(2, (g.mB - (hf.footerH || 0)) / 2)) ) + "px";
+      fc.style.left = g.mL + "px";
+      fc.style.width = g.contentWpx + "px";
       sheet.append(fc);
     }
+    // PAGE/NUMPAGES fields (header/footer clones included).
+    sheet.querySelectorAll(".field-page").forEach((e) => { e.textContent = String(pi + 1); });
+    sheet.querySelectorAll(".field-numpages").forEach((e) => { e.textContent = String(pages.length); });
     wrap.append(sheet);
     content.append(wrap);
+    builtMeta.push({ wrap, pageWpx: g.pageWpx });
   }
   return true;
   }
@@ -2219,6 +2508,8 @@ async function openDocHtml(gen) {
   updateDocScale();
   if (!(await paginateUntil(Infinity))) { measurer.remove(); return; }
   if (!(await buildSheets(sheetIdx))) { measurer.remove(); return; }
+  // NUMPAGES is only known once pagination is complete.
+  content.querySelectorAll(".field-numpages").forEach((e) => { e.textContent = String(pages.length); });
   measurer.remove();
   trackCurrentPage([...content.querySelectorAll(".page-scale-wrap")], "docx");
   saveThumb(makeCoverHtml(coverTitle, coverSnip, `Word · ${pages.length} trang`), true);
@@ -2232,12 +2523,19 @@ async function openDocHtml(gen) {
   function updateDocScale() {
     const avail = content.clientWidth - 20;
     if (!avail) return;
-    const fit = Math.min(1, avail / pageWpx);
-    content.style.setProperty("--doc-scale", String(fit * (cur?.zoom || 1)));
+    const zoom = cur?.zoom || 1;
+    for (const m of builtMeta) {
+      const fit = Math.min(1, avail / m.pageWpx);
+      m.wrap.style.setProperty("--doc-scale", String(fit * zoom));
+    }
+    if (!builtMeta.length) {
+      const fit = Math.min(1, avail / pageWpx);
+      content.style.setProperty("--doc-scale", String(fit * zoom));
+    }
     const zl = $("zoomLabel");
-    if (zl) zl.textContent = Math.round((cur?.zoom || 1) * 100) + "%";
+    if (zl) zl.textContent = Math.round(zoom * 100) + "%";
     const zr = $("zoomRange");
-    if (zr) zr.value = String(Math.round((cur?.zoom || 1) * 100));
+    if (zr) zr.value = String(Math.round(zoom * 100));
   }
   cur.applyZoom = updateDocScale;
   adjustDocContrast();
@@ -2470,7 +2768,7 @@ async function openEpub(gen) {
     const dir = ch.path && ch.path.includes("/") ? ch.path.slice(0, ch.path.lastIndexOf("/")) : "";
     await Promise.all([...body.querySelectorAll("img")].map(async (img) => {
       const src = img.getAttribute("src");
-      if (src && /\.(wmf|emf)([?#]|$)/i.test(src)) {
+      if (src && /\.emf([?#]|$)/i.test(src)) {
         img.replaceWith(makeWmfPlaceholder(src));
         return;
       }
@@ -2479,10 +2777,12 @@ async function openEpub(gen) {
       try {
         const bytes = await fac.entry(path);
         if (bytes.length) {
-          const url = URL.createObjectURL(new Blob([bytes], { type: mimeOf(path) }));
+          const url = URL.createObjectURL(new Blob([bytes], { type: blobTypeFor(path) }));
           cur.urls.push(url);
           img.src = url;
           img.decoding = "async";
+        } else if (/\.wmf$/i.test(path)) {
+          img.replaceWith(makeWmfPlaceholder(path));
         }
       } catch {}
     }));

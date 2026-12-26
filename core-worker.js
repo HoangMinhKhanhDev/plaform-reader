@@ -70,7 +70,18 @@ self.onmessage = (ev) => {
       case "text": reply({ ok: true, text: callStr(ex.doc_text(m.id)) }); break;
       case "rows": reply({ ok: true, text: rawJSON(ex.doc_rows(m.id, m.sheet, m.start, m.n)) }); break;
       case "entry": {
-        const bytes = entry(m.id, m.name);
+        let bytes = entry(m.id, m.name);
+        if (/\.wmf$/i.test(m.name) && bytes.length && typeof ex.doc_wmf_svg === "function") {
+          // Browsers cannot render WMF (Word/MathType equation previews):
+          // convert to SVG in the core; empty result means "unconvertible".
+          try {
+            const ptr = writeIn(bytes);
+            const packed = ex.doc_wmf_svg(ptr, bytes.length);
+            ex.doc_free(ptr, bytes.length);
+            const svg = callStr(packed);
+            bytes = svg ? new TextEncoder().encode(svg) : new Uint8Array(0);
+          } catch { bytes = new Uint8Array(0); }
+        }
         const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
         reply({ ok: true, buf }, [buf]);
         break;

@@ -704,3 +704,22 @@ body.reader-open #viewMenu { top: 76px; }
 .recent-list li { content-visibility: auto; contain-intrinsic-size: auto 96px; }
 .recent-list.gridmode li { contain-intrinsic-size: auto 340px; }
 .cont-card { content-visibility: auto; contain-intrinsic-size: auto 150px; }
+
+/* ---------- fixes: frozen cols, CSV, PPTX anchor/chart/SmartArt, section breaks, PDF errors ---------- */
+table.grid td.frozencol { position: sticky; z-index: 1; box-shadow: 1px 0 0 #d8d5cd; }
+table.grid th.frozencol { position: sticky; z-index: 3; box-shadow: 1px 0 0 #d8d5cd; }
+table.grid td.csv-num { text-align: right; font-variant-numeric: tabular-nums; }
+.csv-note { margin: 0 0 8px; }
+.pptx-vanchor { display: flex; flex-direction: column; height: 100%; }
+.pptx-smartart-node {
+  border: 1px solid var(--line-strong); border-radius: 8px; padding: 6px 10px; margin: 4px 0;
+  background: var(--accent-soft); font-size: 2.2cqw; text-align: center;
+}
+.pptx-chart-svg { display: block; }
+.smartart-node { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; margin: 6px 0; background: var(--track); text-align: center; }
+.section-break { display: none; }
+.pdf-error {
+  background: var(--warn-bg); color: var(--warn-ink); border: 1px solid var(--warn-line);
+  border-radius: 8px; padding: 10px 12px; margin: 8px auto; max-width: 560px; font-size: 13.5px; text-align: left;
+}
+.field-page, .field-numpages { font-variant-numeric: tabular-nums; }
